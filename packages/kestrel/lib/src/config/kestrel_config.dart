@@ -1,0 +1,163 @@
+import 'package:file/file.dart';
+import 'package:yaml/yaml.dart';
+
+/// LLM endpoint configuration (OpenAI-compatible; defaults to LM Studio).
+final class LlmConfig {
+  /// Creates an [LlmConfig].
+  const LlmConfig({
+    this.baseUrl = 'http://localhost:1234/v1',
+    this.model = 'gemma-4',
+    this.apiKeyEnv = 'KESTREL_LLM_API_KEY',
+    this.temperature = 0.2,
+    this.timeoutSeconds = 120,
+  });
+
+  /// Base URL of the OpenAI-compatible API.
+  final String baseUrl;
+
+  /// Model identifier to pass in `/chat/completions`.
+  final String model;
+
+  /// Environment variable name holding the optional Bearer token.
+  final String apiKeyEnv;
+
+  /// Sampling temperature.
+  final double temperature;
+
+  /// Per-request HTTP timeout in seconds.
+  final int timeoutSeconds;
+
+  /// Returns a copy with overridden fields.
+  LlmConfig copyWith({
+    String? baseUrl,
+    String? model,
+    String? apiKeyEnv,
+    double? temperature,
+    int? timeoutSeconds,
+  }) => LlmConfig(
+    baseUrl: baseUrl ?? this.baseUrl,
+    model: model ?? this.model,
+    apiKeyEnv: apiKeyEnv ?? this.apiKeyEnv,
+    temperature: temperature ?? this.temperature,
+    timeoutSeconds: timeoutSeconds ?? this.timeoutSeconds,
+  );
+}
+
+/// Budget guard limits for a verification run.
+final class BudgetConfig {
+  /// Creates a [BudgetConfig].
+  const BudgetConfig({
+    this.maxSteps = 20,
+    this.maxTokens = 120000,
+    this.timeoutSeconds = 300,
+    this.deadControlThreshold = 3,
+  });
+
+  /// Maximum agent turns before halting.
+  final int maxSteps;
+
+  /// Maximum cumulative VLM tokens before halting.
+  final int maxTokens;
+
+  /// Maximum total wall-clock run time in seconds.
+  final int timeoutSeconds;
+
+  /// Consecutive no-change steps that trigger a dead-control defect.
+  final int deadControlThreshold;
+
+  /// Returns a copy with overridden fields.
+  BudgetConfig copyWith({
+    int? maxSteps,
+    int? maxTokens,
+    int? timeoutSeconds,
+    int? deadControlThreshold,
+  }) => BudgetConfig(
+    maxSteps: maxSteps ?? this.maxSteps,
+    maxTokens: maxTokens ?? this.maxTokens,
+    timeoutSeconds: timeoutSeconds ?? this.timeoutSeconds,
+    deadControlThreshold: deadControlThreshold ?? this.deadControlThreshold,
+  );
+}
+
+/// Target Flutter application launch configuration.
+final class AppConfig {
+  /// Creates an [AppConfig].
+  const AppConfig({this.dir, this.device, this.flavor});
+
+  /// Path to the Flutter app directory.
+  final String? dir;
+
+  /// Target Flutter device ID (e.g., iOS Simulator UDID or Android emulator ID).
+  final String? device;
+
+  /// Optional Flutter build flavor.
+  final String? flavor;
+}
+
+/// Top-level configuration loaded from `kestrel.yaml` and CLI flags.
+final class KestrelConfig {
+  /// Creates a [KestrelConfig].
+  const KestrelConfig({
+    this.llm = const LlmConfig(),
+    this.budget = const BudgetConfig(),
+    this.app = const AppConfig(),
+    this.preRunHooks = const <String>[],
+  });
+
+  /// Loads configuration from [file], or returns defaults if missing.
+  factory KestrelConfig.fromFile(File file) {
+    if (!file.existsSync()) return const KestrelConfig();
+    return KestrelConfig.fromYamlString(file.readAsStringSync());
+  }
+
+  /// Parses configuration from a YAML string.
+  factory KestrelConfig.fromYamlString(String content) {
+    final doc = loadYaml(content);
+    if (doc is! YamlMap) return const KestrelConfig();
+
+    final llmMap = doc['llm'] as YamlMap?;
+    final budgetMap = doc['budget'] as YamlMap?;
+    final appMap = doc['app'] as YamlMap?;
+    final hooksMap = doc['hooks'] as YamlMap?;
+
+    final preRunRaw = hooksMap?['preRun'] as YamlList?;
+    final preRun = preRunRaw == null
+        ? const <String>[]
+        : preRunRaw.map((Object? e) => e.toString()).toList(growable: false);
+
+    return KestrelConfig(
+      llm: LlmConfig(
+        baseUrl: llmMap?['baseUrl'] as String? ?? 'http://localhost:1234/v1',
+        model: llmMap?['model'] as String? ?? 'gemma-4',
+        apiKeyEnv: llmMap?['apiKeyEnv'] as String? ?? 'KESTREL_LLM_API_KEY',
+        temperature: (llmMap?['temperature'] as num?)?.toDouble() ?? 0.2,
+        timeoutSeconds: (llmMap?['timeoutSeconds'] as num?)?.toInt() ?? 120,
+      ),
+      budget: BudgetConfig(
+        maxSteps: (budgetMap?['maxSteps'] as num?)?.toInt() ?? 20,
+        maxTokens: (budgetMap?['maxTokens'] as num?)?.toInt() ?? 120000,
+        timeoutSeconds: (budgetMap?['timeoutSeconds'] as num?)?.toInt() ?? 300,
+        deadControlThreshold:
+            (budgetMap?['deadControlThreshold'] as num?)?.toInt() ?? 3,
+      ),
+      app: AppConfig(
+        dir: appMap?['dir'] as String?,
+        device: appMap?['device'] as String?,
+        flavor: appMap?['flavor'] as String?,
+      ),
+      preRunHooks: preRun,
+    );
+  }
+
+  /// LLM client configuration.
+  final LlmConfig llm;
+
+  /// Loop budget limits.
+  final BudgetConfig budget;
+
+  /// Flutter app launch configuration.
+  final AppConfig app;
+
+  /// Shell commands executed before launching a verification run.
+  final List<String> preRunHooks;
+}
