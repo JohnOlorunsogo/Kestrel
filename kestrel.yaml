@@ -1,0 +1,16 @@
+# Example Kestrel configuration for local LM Studio + buggy_shop.
+llm:
+  baseUrl: http://localhost:1234/v1
+  model: google/gemma-4-12b
+  apiKeyEnv: KESTREL_LLM_API_KEY
+  temperature: 0.2
+  timeoutSeconds: 120
+
+budget:
+  maxSteps: 20
+  maxTokens: 120000
+  timeoutSeconds: 300
+  deadControlThreshold: 3
+
+app:
+  dir: examples/buggy_shop
