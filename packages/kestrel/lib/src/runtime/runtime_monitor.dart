@@ -140,7 +140,9 @@ final class RuntimeMonitor {
     // (e.g., when both kestrel.error and Flutter.Error fire for one overflow).
     final duplicate = _buffer.any(
       (RuntimeAlert existing) =>
-          existing.type == alert.type && existing.message == alert.message,
+          (existing.type == alert.type && existing.message == alert.message) ||
+          (existing.type == RuntimeAlertType.renderFlexOverflow &&
+              alert.message.contains('thrown during layout')),
     );
     if (!duplicate) {
       _buffer.add(alert);

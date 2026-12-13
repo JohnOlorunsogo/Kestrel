@@ -37,7 +37,7 @@ final class ErrorTap {
       type: type,
       message: message,
       source: _parseFirstAppSource(
-        '${details.toStringShort()}\n$message\n${stack ?? ''}',
+        '${details.toString()}\n$message\n${stack ?? ''}',
       ),
       stackTrace: _truncate(stack),
       timestampMs: DateTime.now().millisecondsSinceEpoch,
