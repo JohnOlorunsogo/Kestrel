@@ -1,0 +1,33 @@
+# Dart & Flutter
+.dart_tool/
+.packages
+build/
+pubspec.lock
+*.iml
+*.ipr
+*.iws
+.idea/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Kestrel run artifacts
+.kestrel/
+tool/spike/out/
+
+# macOS / OS
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Native build artifacts
+examples/buggy_shop/ios/Pods/
+examples/buggy_shop/ios/.symlinks/
+examples/buggy_shop/ios/Flutter/ephemeral/
+examples/buggy_shop/android/.gradle/
+examples/buggy_shop/android/local.properties
