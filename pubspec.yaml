@@ -6,3 +6,4 @@ environment:
 
 workspace:
   - packages/kestrel_protocol
+  - packages/kestrel_probe
