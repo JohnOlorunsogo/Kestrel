@@ -4,17 +4,20 @@ import 'dart:io';
 import 'package:args/command_runner.dart';
 import 'package:file/local.dart';
 import 'package:kestrel_protocol/kestrel_protocol.dart';
+import 'package:logging/logging.dart';
 import 'package:path/path.dart' as p;
 import 'package:process/process.dart';
 
 import '../brain/prompt_builder.dart';
 import '../brain/qa_brain.dart';
+import '../config/environment_resolver.dart';
 import '../config/kestrel_config.dart';
 import '../device/device_driver.dart';
 import '../input/input_driver.dart';
 import '../llm/llm_client.dart';
 import '../orchestrator/verify_loop.dart';
 import '../perception/perceiver.dart';
+import '../report/console_reporter.dart';
 import '../report/report_writer.dart';
 import '../runtime/runtime_monitor.dart';
 import '../session/app_session.dart';
@@ -26,11 +29,18 @@ CommandRunner<int> buildKestrelRunner() {
     'kestrel',
     'Independent adversarial QA agent for Flutter applications.',
   );
-  runner.argParser.addOption(
-    'config',
-    defaultsTo: 'kestrel.yaml',
-    help: 'Path to kestrel.yaml configuration file.',
-  );
+  runner.argParser
+    ..addOption(
+      'config',
+      defaultsTo: 'kestrel.yaml',
+      help: 'Path to kestrel.yaml configuration file.',
+    )
+    ..addFlag(
+      'verbose',
+      abbr: 'v',
+      negatable: false,
+      help: 'Show full VLM thoughts and internal debug logs.',
+    );
   runner
     ..addCommand(DoctorCommand())
     ..addCommand(SnapshotCommand())
@@ -45,56 +55,98 @@ KestrelConfig _loadConfig(Command<int> command) {
   return KestrelConfig.fromFile(fs.file(configPath));
 }
 
-Future<({AppSession session, DeviceDriver device})> _openTarget({
+bool _isVerbose(Command<int> command) =>
+    command.globalResults?['verbose'] as bool? ?? false;
+
+void _configureLogging({required bool verbose}) {
+  Logger.root.level = verbose ? Level.INFO : Level.OFF;
+}
+
+Future<
+  ({
+    AppSession session,
+    DeviceDriver device,
+    String targetSummary,
+    String deviceSummary,
+  })
+>
+_openTarget({
   required KestrelConfig config,
+  required ConsoleReporter console,
   String? appDir,
   String? deviceId,
   String? vmServiceUriRaw,
   String? platformOverride,
 }) async {
-  final effectiveAppDir = appDir ?? config.app.dir;
-  final effectiveDevice = deviceId ?? config.app.device;
+  const resolver = EnvironmentResolver();
 
-  AppSession session;
-  String? resolvedDeviceId = effectiveDevice;
+  final detectedDevice = await resolver.inferDevice(
+    explicitDevice: deviceId ?? config.app.device,
+    explicitPlatform: platformOverride,
+  );
+  final resolvedDeviceId = detectedDevice?.id ?? deviceId ?? config.app.device;
+  final resolvedPlatform =
+      platformOverride ?? detectedDevice?.platform ?? 'ios';
+  final deviceInferred =
+      deviceId == null && config.app.device == null && detectedDevice != null;
+  final deviceSummary = detectedDevice != null
+      ? '${detectedDevice.label} ($resolvedPlatform${deviceInferred ? ', inferred' : ''})'
+      : '$resolvedPlatform (default)';
+
+  final device = resolvedPlatform == 'android'
+      ? AndroidEmulatorDriver(serial: resolvedDeviceId)
+      : IosSimulatorDriver(deviceId: resolvedDeviceId ?? 'booted');
 
   if (vmServiceUriRaw != null && vmServiceUriRaw.isNotEmpty) {
-    session = await AppSession.attach(Uri.parse(vmServiceUriRaw));
-  } else if (effectiveAppDir != null && effectiveAppDir.isNotEmpty) {
-    final launcher = FlutterRunLauncher();
-    final launched = await launcher.launch(
-      appDir: effectiveAppDir,
-      deviceId: effectiveDevice,
-      flavor: config.app.flavor,
+    console.info('Attaching to $vmServiceUriRaw...');
+    final session = await AppSession.attach(Uri.parse(vmServiceUriRaw));
+    console.ok(
+      'Connected to VM Service (kestrel_probe v$kestrelProtocolVersion)',
     );
-    resolvedDeviceId = launched.deviceId ?? resolvedDeviceId;
-    session = await AppSession.attach(
-      launched.vmServiceUri,
-      launchedApp: launched,
+    return (
+      session: session,
+      device: device,
+      targetSummary: 'attached ($vmServiceUriRaw)',
+      deviceSummary: deviceSummary,
     );
-  } else {
+  }
+
+  final explicitApp = appDir ?? config.app.dir;
+  final resolvedAppDir = resolver.inferAppDir(explicit: explicitApp);
+  if (resolvedAppDir == null) {
     throw UsageException(
-      'Specify either --app <dir> or --vm-service-uri <ws://...>.',
+      'Could not infer a Flutter app in the current directory. '
+          'Run inside a Flutter project, pass --app <dir>, or pass --vm-service-uri <ws://...>.',
       '',
     );
   }
 
-  final device = _resolveDeviceDriver(
-    platformOverride: platformOverride,
-    deviceId: resolvedDeviceId,
-  );
-  return (session: session, device: device);
-}
+  final appInferred = explicitApp == null;
+  final displayApp = resolvedAppDir == Directory.current.path
+      ? '.'
+      : resolvedAppDir;
+  console.info('Launching Flutter app "$displayApp" on $deviceSummary...');
 
-DeviceDriver _resolveDeviceDriver({
-  String? platformOverride,
-  String? deviceId,
-}) {
-  if (platformOverride == 'android' ||
-      (deviceId != null && deviceId.startsWith('emulator-'))) {
-    return AndroidEmulatorDriver(serial: deviceId);
-  }
-  return IosSimulatorDriver(deviceId: deviceId ?? 'booted');
+  final launcher = FlutterRunLauncher();
+  final launched = await launcher.launch(
+    appDir: resolvedAppDir,
+    deviceId: resolvedDeviceId,
+    flavor: config.app.flavor,
+  );
+  console.ok('App launched (${launched.vmServiceUri})');
+
+  final session = await AppSession.attach(
+    launched.vmServiceUri,
+    launchedApp: launched,
+  );
+  console.ok('Attached to VM Service (kestrel_probe v$kestrelProtocolVersion)');
+
+  return (
+    session: session,
+    device: device,
+    targetSummary: '$displayApp${appInferred ? ' (inferred)' : ''}',
+    deviceSummary: deviceSummary,
+  );
 }
 
 /// Checks local toolchain, simulators/emulators, and LLM endpoint readiness.
@@ -116,6 +168,7 @@ final class DoctorCommand extends Command<int> {
 
   @override
   Future<int> run() async {
+    _configureLogging(verbose: _isVerbose(this));
     const pm = LocalProcessManager();
     final config = _loadConfig(this);
     final baseUrl = argResults?['llm-url'] as String? ?? config.llm.baseUrl;
@@ -175,13 +228,21 @@ final class SnapshotCommand extends Command<int> {
   /// Creates a [SnapshotCommand].
   SnapshotCommand() {
     argParser
-      ..addOption('app', help: 'Path to Flutter app directory to launch.')
+      ..addOption(
+        'app',
+        help: 'Path to Flutter app directory (inferred from CWD if omitted).',
+      )
       ..addOption('device', abbr: 'd', help: 'Target Flutter device ID.')
       ..addOption(
         'vm-service-uri',
         help: 'Attach to an existing VM Service URI.',
       )
       ..addOption('platform', allowed: <String>['ios', 'android'])
+      ..addFlag(
+        'close-app',
+        negatable: false,
+        help: 'Stop the launched app after capturing (default leaves it open).',
+      )
       ..addOption(
         'out',
         defaultsTo: '.kestrel/snapshot',
@@ -198,12 +259,18 @@ final class SnapshotCommand extends Command<int> {
 
   @override
   Future<int> run() async {
+    final verbose = _isVerbose(this);
+    _configureLogging(verbose: verbose);
+    final console = ConsoleReporter(verbose: verbose);
     final config = _loadConfig(this);
+    final closeApp = argResults!['close-app'] as bool;
     final outDir = Directory(argResults!['out'] as String)
       ..createSync(recursive: true);
 
+    console.phase(1, 2, 'Launching & attaching...');
     final target = await _openTarget(
       config: config,
+      console: console,
       appDir: argResults!['app'] as String?,
       deviceId: argResults!['device'] as String?,
       vmServiceUriRaw: argResults!['vm-service-uri'] as String?,
@@ -213,6 +280,7 @@ final class SnapshotCommand extends Command<int> {
     final monitor = RuntimeMonitor();
     try {
       await monitor.start(target.session.vmService);
+      console.phase(2, 2, 'Capturing snapshot...');
       final perceiver = Perceiver(
         inputDriver: ProbeInputDriver(target.session),
         deviceDriver: target.device,
@@ -228,14 +296,14 @@ final class SnapshotCommand extends Command<int> {
         const JsonEncoder.withIndent('  ').convert(obs.toVlmPayload()),
       );
 
-      stdout.writeln(
+      console.ok(
         'Captured ${obs.snapshot.elements.length} elements '
         '(${obs.runtimeAlerts.length} runtime alerts) -> ${outDir.path}',
       );
       return 0;
     } finally {
       await monitor.stop();
-      await target.session.close();
+      await target.session.close(stopApp: closeApp);
     }
   }
 }
@@ -252,7 +320,10 @@ final class VerifyCommand extends Command<int> {
         allowed: <String>['smoke', 'adversarial'],
         defaultsTo: 'smoke',
       )
-      ..addOption('app', help: 'Path to Flutter app directory to launch.')
+      ..addOption(
+        'app',
+        help: 'Path to Flutter app directory (inferred from CWD if omitted).',
+      )
       ..addOption('device', abbr: 'd', help: 'Target Flutter device ID.')
       ..addOption(
         'vm-service-uri',
@@ -260,8 +331,16 @@ final class VerifyCommand extends Command<int> {
       )
       ..addOption('platform', allowed: <String>['ios', 'android'])
       ..addOption('llm-url', help: 'Override OpenAI-compatible base URL.')
-      ..addOption('model', help: 'Override model identifier (e.g., gemma-4).')
+      ..addOption(
+        'model',
+        help: 'Override model ID (auto-detected from /models if omitted).',
+      )
       ..addOption('max-steps', help: 'Maximum agent steps.')
+      ..addFlag(
+        'close-app',
+        negatable: false,
+        help: 'Stop the launched app when finished (default leaves it open).',
+      )
       ..addOption(
         'out',
         defaultsTo: '.kestrel/runs',
@@ -278,9 +357,15 @@ final class VerifyCommand extends Command<int> {
 
   @override
   Future<int> run() async {
+    final verbose = _isVerbose(this);
+    _configureLogging(verbose: verbose);
+    final console = ConsoleReporter(verbose: verbose);
     final config = _loadConfig(this);
+    const resolver = EnvironmentResolver();
+
     final goal = argResults!['goal'] as String;
     final mode = QaMode.fromName(argResults!['mode'] as String?);
+    final closeApp = argResults!['close-app'] as bool;
     final specPath = argResults!['spec'] as String?;
     final specText = specPath != null && File(specPath).existsSync()
         ? File(specPath).readAsStringSync()
@@ -289,17 +374,44 @@ final class VerifyCommand extends Command<int> {
     final maxSteps =
         int.tryParse(argResults!['max-steps'] as String? ?? '') ??
         config.budget.maxSteps;
-    final llmConfig = config.llm.copyWith(
-      baseUrl: argResults!['llm-url'] as String?,
-      model: argResults!['model'] as String?,
-    );
 
+    final baseLlmConfig = config.llm.copyWith(
+      baseUrl: argResults!['llm-url'] as String?,
+    );
+    final explicitModel =
+        argResults!['model'] as String? ??
+        (config.llm.modelExplicit ? config.llm.model : null);
+
+    final probeClient = OpenAiCompatibleClient(
+      config: baseLlmConfig.copyWith(timeoutSeconds: 8),
+    );
+    final modelResolution = await resolver.inferModel(
+      llmClient: probeClient,
+      explicitModel: explicitModel,
+      fallbackModel: baseLlmConfig.model,
+    );
+    final llmConfig = baseLlmConfig.copyWith(model: modelResolution.model);
+    final llmSummary =
+        '${llmConfig.model} @ ${llmConfig.baseUrl}'
+        '${modelResolution.inferred ? ' (inferred)' : ''}';
+
+    console.phase(1, 3, 'Launching & attaching...');
     final target = await _openTarget(
       config: config,
+      console: console,
       appDir: argResults!['app'] as String?,
       deviceId: argResults!['device'] as String?,
       vmServiceUriRaw: argResults!['vm-service-uri'] as String?,
       platformOverride: argResults!['platform'] as String?,
+    );
+
+    console.header(
+      goal: goal,
+      mode: mode.name,
+      maxSteps: maxSteps,
+      targetSummary: target.targetSummary,
+      deviceSummary: target.deviceSummary,
+      llmSummary: llmSummary,
     );
 
     final monitor = RuntimeMonitor();
@@ -325,37 +437,28 @@ final class VerifyCommand extends Command<int> {
         budget: config.budget.copyWith(maxSteps: maxSteps),
       );
 
+      console.phase(2, 3, 'Running verification loop...');
       final report = await loop.run(
         goal: goal,
         specText: specText,
-        onStep: (StepRecord record) => writer.writeStep(runDir, record),
+        onStep: (StepRecord record) async {
+          console.step(record, maxSteps: maxSteps);
+          await writer.writeStep(runDir, record);
+        },
       );
 
       final files = await writer.writeFinal(runDir, report);
-      stdout
-        ..writeln('')
-        ..writeln('=== Kestrel Summary ===')
-        ..writeln(
-          'Verdict : ${report.verdict.name.toUpperCase()} (${report.stopReason})',
-        )
-        ..writeln('Findings: ${report.findings.length}')
-        ..writeln(
-          'Steps   : ${report.steps.length} · Tokens: ${report.totalTokens}',
-        )
-        ..writeln('Report  : ${files.reportJson.path}')
-        ..writeln('Repro   : ${files.reproPrompt.path}');
-
-      for (final f in report.findings) {
-        stdout.writeln(
-          '  - [${f.severity.name.toUpperCase()}] (${f.origin.name}) ${f.title}'
-          '${f.source != null ? ' @ ${f.source!.formatted}' : ''}',
-        );
-      }
+      console.summary(
+        report: report,
+        reportJsonPath: files.reportJson.path,
+        reproPromptPath: files.reproPrompt.path,
+        appLeftOpen: !closeApp,
+      );
 
       return report.verdict == RunVerdict.pass ? 0 : 1;
     } finally {
       await monitor.stop();
-      await target.session.close();
+      await target.session.close(stopApp: closeApp);
     }
   }
 }

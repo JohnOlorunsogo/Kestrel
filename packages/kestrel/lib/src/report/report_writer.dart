@@ -72,7 +72,9 @@ final class ReportWriter {
       ..writeln()
       ..writeln('- **Goal:** ${report.goal}')
       ..writeln('- **Mode:** `${report.mode.name}`')
-      ..writeln('- **Verdict:** `${report.verdict.name.toUpperCase()}`')
+      ..writeln(
+        '- **Verdict:** `${report.verdict.name.toUpperCase()}` (${report.verdictReason})',
+      )
       ..writeln('- **Summary:** ${report.summary}')
       ..writeln(
         '- **Steps:** ${report.steps.length} · '

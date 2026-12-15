@@ -93,15 +93,22 @@ final class AppSession {
     );
   }
 
-  /// Disposes the VM Service connection and stops any launched Flutter process.
-  Future<void> close() async {
+  /// Disposes the VM Service connection and detaches (or stops) the app.
+  ///
+  /// By default (`stopApp: false`), detaches `flutter run` so the app stays
+  /// open on the simulator/emulator.
+  Future<void> close({bool stopApp = false}) async {
     try {
       await vmService.dispose();
     } on Object catch (error) {
       _logger.fine('Ignoring VM service dispose error: $error');
     }
     if (launchedApp != null) {
-      await launchedApp!.stop();
+      if (stopApp) {
+        await launchedApp!.stop();
+      } else {
+        await launchedApp!.detach();
+      }
     }
   }
 

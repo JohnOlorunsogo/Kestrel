@@ -27,7 +27,34 @@ final class LaunchedApp {
   /// Flutter device ID, if reported.
   final String? deviceId;
 
-  /// Gracefully terminates the launched `flutter run` process.
+  /// Detaches `flutter run` cleanly while leaving the app open on the device.
+  Future<void> detach() async {
+    try {
+      if (appId != null) {
+        process.stdin.writeln(
+          jsonEncode(<Map<String, Object?>>[
+            <String, Object?>{
+              'id': 1,
+              'method': 'app.detach',
+              'params': <String, Object?>{'appId': appId},
+            },
+          ]),
+        );
+        await process.stdin.flush();
+      }
+    } on Object {
+      // Ignore stdin write failures during detach.
+    }
+    await process.exitCode.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () {
+        process.kill(ProcessSignal.sigterm);
+        return -1;
+      },
+    );
+  }
+
+  /// Gracefully terminates the launched `flutter run` process and closes the app.
   Future<void> stop() async {
     try {
       if (appId != null) {

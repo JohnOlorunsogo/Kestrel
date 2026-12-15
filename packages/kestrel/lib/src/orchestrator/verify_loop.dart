@@ -35,6 +35,16 @@ final class StepRecord {
   final bool fingerprintChanged;
 }
 
+/// Returns `true` if [finding] should cause a passing run to fail.
+///
+/// Authoritative deterministic detector findings (runtime errors, layout
+/// overflows, dead controls) and `high`/`critical` VLM findings are blocking;
+/// `low`/`medium` VLM observations are kept as non-blocking notes.
+bool isBlockingFinding(Finding finding) =>
+    finding.origin == FindingOrigin.detector ||
+    finding.severity == FindingSeverity.high ||
+    finding.severity == FindingSeverity.critical;
+
 /// Final outcome and collected defects of a Kestrel verification run.
 final class RunReport {
   /// Creates a [RunReport].
@@ -42,6 +52,7 @@ final class RunReport {
     required this.goal,
     required this.mode,
     required this.verdict,
+    required this.verdictReason,
     required this.summary,
     required this.steps,
     required this.findings,
@@ -58,6 +69,9 @@ final class RunReport {
 
   /// Final verdict.
   final RunVerdict verdict;
+
+  /// Human-readable explanation of why [verdict] was chosen.
+  final String verdictReason;
 
   /// Concise run summary.
   final String summary;
@@ -82,6 +96,7 @@ final class RunReport {
     'goal': goal,
     'mode': mode.name,
     'verdict': verdict.name,
+    'verdictReason': verdictReason,
     'summary': summary,
     'stopReason': stopReason,
     'stepCount': steps.length,
@@ -151,6 +166,7 @@ final class VerifyLoop {
     var totalTokens = 0;
     var stopReason = 'max_steps';
     var verdict = RunVerdict.fail;
+    var verdictReason = 'reached max steps (${budget.maxSteps}) without done';
     var summary = 'Reached maximum step limit (${budget.maxSteps}).';
 
     AgentAction? previousAction;
@@ -159,6 +175,7 @@ final class VerifyLoop {
     for (var step = 1; step <= budget.maxSteps; step++) {
       if (stopwatch.elapsed.inSeconds >= budget.timeoutSeconds) {
         stopReason = 'timeout';
+        verdictReason = 'timed out after ${budget.timeoutSeconds}s';
         summary = 'Run timed out after ${budget.timeoutSeconds}s.';
         break;
       }
@@ -185,6 +202,7 @@ final class VerifyLoop {
         );
         stopReason = 'dead_control';
         verdict = RunVerdict.fail;
+        verdictReason = 'dead control detected';
         summary = stagnation.finding!.title;
         break;
       }
@@ -229,13 +247,18 @@ final class VerifyLoop {
 
       if (action is DoneAction) {
         stopReason = 'done';
-        verdict = findingsByKey.isNotEmpty ? RunVerdict.fail : action.verdict;
+        verdict = action.verdict;
+        verdictReason = action.verdict == RunVerdict.pass
+            ? 'goal completed'
+            : 'agent reported ${action.verdict.name}';
         summary = action.summary;
         break;
       }
 
       if (totalTokens >= budget.maxTokens) {
         stopReason = 'max_tokens';
+        verdictReason =
+            'reached token budget ($totalTokens >= ${budget.maxTokens})';
         summary = 'Reached token budget ($totalTokens >= ${budget.maxTokens}).';
         break;
       }
@@ -258,14 +281,26 @@ final class VerifyLoop {
         return a.step.compareTo(b.step);
       });
 
-    if (orderedFindings.isNotEmpty && verdict == RunVerdict.pass) {
-      verdict = RunVerdict.fail;
+    final blockingCount = orderedFindings.where(isBlockingFinding).length;
+    final noteCount = orderedFindings.length - blockingCount;
+    if (verdict == RunVerdict.pass) {
+      if (blockingCount > 0) {
+        verdict = RunVerdict.fail;
+        verdictReason =
+            'downgraded from PASS by $blockingCount blocking '
+            'finding${blockingCount == 1 ? '' : 's'}';
+      } else if (noteCount > 0) {
+        verdictReason =
+            'goal completed with $noteCount non-blocking '
+            'note${noteCount == 1 ? '' : 's'}';
+      }
     }
 
     return RunReport(
       goal: goal,
       mode: brain.promptBuilder.mode,
       verdict: verdict,
+      verdictReason: verdictReason,
       summary: summary,
       steps: steps,
       findings: orderedFindings,

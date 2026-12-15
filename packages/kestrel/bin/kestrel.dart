@@ -5,7 +5,7 @@ import 'package:kestrel/kestrel.dart';
 import 'package:logging/logging.dart';
 
 Future<void> main(List<String> arguments) async {
-  Logger.root.level = Level.INFO;
+  Logger.root.level = Level.OFF;
   Logger.root.onRecord.listen((LogRecord record) {
     stderr.writeln(
       '[${record.level.name}] ${record.loggerName}: ${record.message}',
@@ -20,9 +20,10 @@ Future<void> main(List<String> arguments) async {
     stderr.writeln(error);
     exitCode = 64;
   } on Object catch (error, stack) {
-    stderr
-      ..writeln('Kestrel error: $error')
-      ..writeln(stack);
+    stderr.writeln('Kestrel error: $error');
+    if (arguments.contains('--verbose') || arguments.contains('-v')) {
+      stderr.writeln(stack);
+    }
     exitCode = 2;
   }
 }

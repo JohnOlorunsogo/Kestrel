@@ -142,6 +142,7 @@ void main() {
 
         // Authoritative runtime alert overrides VLM "pass" verdict.
         expect(report.verdict, RunVerdict.fail);
+        expect(report.verdictReason, contains('downgraded from PASS'));
         expect(report.findings, hasLength(1));
         expect(report.findings.first.origin, FindingOrigin.detector);
         expect(report.findings.first.category, 'layout_overflow');
@@ -159,6 +160,50 @@ void main() {
           contains('package:buggy_shop/screens/checkout_screen.dart:114'),
         );
         expect(fs.file('${runDir.path}/steps/01-som.png').existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'keeps PASS verdict when only low/medium VLM notes are present',
+      () async {
+        final fakeInput = _FakeInputDriver(
+          const UiSnapshot(
+            snapshotId: 1,
+            route: '/home',
+            viewport: ViewportInfo(
+              width: 400,
+              height: 800,
+              devicePixelRatio: 1,
+            ),
+            elements: <UiElement>[],
+            visibleText: <String>['Welcome'],
+          ),
+        );
+
+        final perceiver = Perceiver(
+          inputDriver: fakeInput,
+          deviceDriver: _FakeDeviceDriver(makeBlankPng()),
+          runtimeMonitor: RuntimeMonitor(),
+        );
+
+        final brain = QaBrain(
+          llmClient: _FakeLlmClient(<String>[
+            '{"thought":"All good.","findings":[{"severity":"low","category":"polish","title":"Tight spacing","evidence":"Header looks slightly snug"}],"action":{"type":"done","verdict":"pass","summary":"Flow succeeded"}}',
+          ]),
+          promptBuilder: const PromptBuilder(mode: QaMode.smoke),
+        );
+
+        final loop = VerifyLoop(
+          perceiver: perceiver,
+          brain: brain,
+          inputDriver: fakeInput,
+        );
+        final report = await loop.run(goal: 'Open home screen');
+
+        expect(report.verdict, RunVerdict.pass);
+        expect(report.verdictReason, contains('1 non-blocking note'));
+        expect(report.findings, hasLength(1));
+        expect(isBlockingFinding(report.findings.first), isFalse);
       },
     );
   });
