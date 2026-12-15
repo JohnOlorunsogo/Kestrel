@@ -15,6 +15,7 @@ export 'src/orchestrator/verify_loop.dart';
 export 'src/perception/perceiver.dart';
 export 'src/perception/screen_fingerprint.dart';
 export 'src/perception/som_annotator.dart';
+export 'src/report/console_reporter.dart';
 export 'src/report/report_writer.dart';
 export 'src/runtime/runtime_monitor.dart';
 export 'src/session/app_session.dart';
