@@ -7,6 +7,7 @@ final class LlmConfig {
   const LlmConfig({
     this.baseUrl = 'http://localhost:1234/v1',
     this.model = 'gemma-4',
+    this.modelExplicit = false,
     this.apiKeyEnv = 'KESTREL_LLM_API_KEY',
     this.temperature = 0.2,
     this.timeoutSeconds = 120,
@@ -17,6 +18,9 @@ final class LlmConfig {
 
   /// Model identifier to pass in `/chat/completions`.
   final String model;
+
+  /// Whether [model] was explicitly specified in config or CLI flags.
+  final bool modelExplicit;
 
   /// Environment variable name holding the optional Bearer token.
   final String apiKeyEnv;
@@ -31,12 +35,14 @@ final class LlmConfig {
   LlmConfig copyWith({
     String? baseUrl,
     String? model,
+    bool? modelExplicit,
     String? apiKeyEnv,
     double? temperature,
     int? timeoutSeconds,
   }) => LlmConfig(
     baseUrl: baseUrl ?? this.baseUrl,
     model: model ?? this.model,
+    modelExplicit: modelExplicit ?? (model != null ? true : this.modelExplicit),
     apiKeyEnv: apiKeyEnv ?? this.apiKeyEnv,
     temperature: temperature ?? this.temperature,
     timeoutSeconds: timeoutSeconds ?? this.timeoutSeconds,
@@ -125,10 +131,12 @@ final class KestrelConfig {
         ? const <String>[]
         : preRunRaw.map((Object? e) => e.toString()).toList(growable: false);
 
+    final configuredModel = llmMap?['model'] as String?;
     return KestrelConfig(
       llm: LlmConfig(
         baseUrl: llmMap?['baseUrl'] as String? ?? 'http://localhost:1234/v1',
-        model: llmMap?['model'] as String? ?? 'gemma-4',
+        model: configuredModel ?? 'gemma-4',
+        modelExplicit: configuredModel != null && configuredModel.isNotEmpty,
         apiKeyEnv: llmMap?['apiKeyEnv'] as String? ?? 'KESTREL_LLM_API_KEY',
         temperature: (llmMap?['temperature'] as num?)?.toDouble() ?? 0.2,
         timeoutSeconds: (llmMap?['timeoutSeconds'] as num?)?.toInt() ?? 120,

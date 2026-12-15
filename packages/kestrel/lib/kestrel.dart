@@ -5,6 +5,7 @@ export 'src/brain/action_parser.dart';
 export 'src/brain/prompt_builder.dart';
 export 'src/brain/qa_brain.dart';
 export 'src/cli/commands.dart';
+export 'src/config/environment_resolver.dart';
 export 'src/config/kestrel_config.dart';
 export 'src/device/device_driver.dart';
 export 'src/input/input_driver.dart';
