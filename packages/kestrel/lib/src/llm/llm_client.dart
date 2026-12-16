@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -6,6 +7,14 @@ import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
 import '../config/kestrel_config.dart';
+
+/// Callback invoked before sleeping for a retry attempt.
+typedef RetryCallback = void Function(
+  int attempt,
+  int maxRetries,
+  Object error,
+  Duration delay,
+);
 
 /// Token usage reported by an LLM completion response.
 final class LlmUsage {
@@ -78,17 +87,27 @@ final class OpenAiCompatibleClient implements LlmClient {
   /// Creates an [OpenAiCompatibleClient].
   OpenAiCompatibleClient({
     required this.config,
+    this.retry = const RetryConfig(),
+    this.onRetry,
     http.Client? httpClient,
     Map<String, String>? environment,
     Logger? logger,
   }) : _httpClient = httpClient ?? http.Client(),
+       _ownsHttpClient = httpClient == null,
        _environment = environment ?? Platform.environment,
        _logger = logger ?? Logger('kestrel.llm');
 
   /// Endpoint and model configuration.
   final LlmConfig config;
 
-  final http.Client _httpClient;
+  /// Retry policy for transient network, socket, and 5xx/429 failures.
+  final RetryConfig retry;
+
+  /// Optional hook invoked whenever a transient LLM failure triggers a retry.
+  final RetryCallback? onRetry;
+
+  http.Client _httpClient;
+  final bool _ownsHttpClient;
   final Map<String, String> _environment;
   final Logger _logger;
 
@@ -137,22 +156,27 @@ final class OpenAiCompatibleClient implements LlmClient {
   @override
   Future<List<String>> listModels() async {
     final uri = _endpoint('/models');
-    final response = await _httpClient
-        .get(uri, headers: _headers())
-        .timeout(Duration(seconds: config.timeoutSeconds));
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw HttpException(
-        'GET $uri failed with HTTP ${response.statusCode}: ${response.body}',
-        uri: uri,
-      );
-    }
-    final decoded = jsonDecode(response.body) as Map<String, Object?>;
-    final data = decoded['data'] as List<Object?>? ?? const <Object?>[];
-    return data
-        .whereType<Map<String, Object?>>()
-        .map((Map<String, Object?> item) => item['id'] as String? ?? '')
-        .where((String id) => id.isNotEmpty)
-        .toList(growable: false);
+    return _withRetry<List<String>>(() async {
+      final response = await _httpClient
+          .get(uri, headers: _headers())
+          .timeout(Duration(seconds: config.timeoutSeconds));
+      if (_isRetryableStatus(response.statusCode)) {
+        throw _RetryableHttpException(response.statusCode, response.body, uri);
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw HttpException(
+          'GET $uri failed with HTTP ${response.statusCode}: ${response.body}',
+          uri: uri,
+        );
+      }
+      final decoded = jsonDecode(response.body) as Map<String, Object?>;
+      final data = decoded['data'] as List<Object?>? ?? const <Object?>[];
+      return data
+          .whereType<Map<String, Object?>>()
+          .map((Map<String, Object?> item) => item['id'] as String? ?? '')
+          .where((String id) => id.isNotEmpty)
+          .toList(growable: false);
+    });
   }
 
   @override
@@ -173,11 +197,13 @@ final class OpenAiCompatibleClient implements LlmClient {
     Object? lastError;
     for (final format in formats) {
       try {
-        return await _postCompletion(
-          systemPrompt: systemPrompt,
-          userPrompt: userPrompt,
-          imagePng: imagePng,
-          responseFormat: format,
+        return await _withRetry<LlmResponse>(
+          () => _postCompletion(
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt,
+            imagePng: imagePng,
+            responseFormat: format,
+          ),
         );
       } on _UnsupportedResponseFormatException catch (error) {
         _logger.fine('Falling back from response_format: ${error.message}');
@@ -227,6 +253,9 @@ final class OpenAiCompatibleClient implements LlmClient {
         throw _UnsupportedResponseFormatException(response.body);
       }
     }
+    if (_isRetryableStatus(response.statusCode)) {
+      throw _RetryableHttpException(response.statusCode, response.body, uri);
+    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw HttpException(
         'POST $uri failed with HTTP ${response.statusCode}: ${response.body}',
@@ -271,15 +300,67 @@ final class OpenAiCompatibleClient implements LlmClient {
 
   Map<String, String> _headers() {
     final apiKey = _environment[config.apiKeyEnv];
+    final uri = Uri.tryParse(config.baseUrl);
+    final isLocal = uri?.host == 'localhost' || uri?.host == '127.0.0.1';
     return <String, String>{
       'Content-Type': 'application/json',
+      // Avoid stale keep-alive sockets against local servers (e.g. LM Studio).
+      if (isLocal) 'Connection': 'close',
       if (apiKey != null && apiKey.isNotEmpty)
         'Authorization': 'Bearer $apiKey',
     };
   }
+
+  Future<T> _withRetry<T>(Future<T> Function() action) async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await action();
+      } on Object catch (error) {
+        if (!_isTransientError(error) || attempt >= retry.maxRetries) {
+          rethrow;
+        }
+        final nextAttempt = attempt + 1;
+        final delay = retry.delayForAttempt(nextAttempt);
+        _logger.warning(
+          'Transient LLM error ($error); retrying $nextAttempt/${retry.maxRetries} '
+          'in ${delay.inMilliseconds}ms',
+        );
+        onRetry?.call(nextAttempt, retry.maxRetries, error, delay);
+        _resetClientIfOwned();
+        await Future<void>.delayed(delay);
+      }
+    }
+  }
+
+  void _resetClientIfOwned() {
+    if (!_ownsHttpClient) return;
+    try {
+      _httpClient.close();
+    } on Object {
+      // Ignore close errors on broken sockets.
+    }
+    _httpClient = http.Client();
+  }
+
+  static bool _isRetryableStatus(int code) =>
+      code == 408 || code == 429 || (code >= 500 && code <= 599);
+
+  static bool _isTransientError(Object error) =>
+      error is http.ClientException ||
+      error is SocketException ||
+      error is HandshakeException ||
+      error is TimeoutException ||
+      error is _RetryableHttpException;
 }
 
 final class _UnsupportedResponseFormatException implements Exception {
   const _UnsupportedResponseFormatException(this.message);
   final String message;
+}
+
+final class _RetryableHttpException extends HttpException {
+  _RetryableHttpException(this.statusCode, String body, Uri uri)
+    : super('HTTP $statusCode from $uri: $body', uri: uri);
+
+  final int statusCode;
 }

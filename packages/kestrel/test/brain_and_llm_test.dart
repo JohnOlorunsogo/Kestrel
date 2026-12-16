@@ -112,6 +112,59 @@ Let me inspect element 3.
         isA<BackAction>(),
       );
     });
+
+    test(
+      'retries and recovers from Connection closed ClientException',
+      () async {
+        var calls = 0;
+        var retryNotices = 0;
+        final mockHttp = MockClient((http.Request request) async {
+          calls += 1;
+          if (calls <= 2) {
+            throw http.ClientException(
+              'Connection closed before full header was received',
+              request.url,
+            );
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'choices': <Object?>[
+                <String, Object?>{
+                  'message': <String, Object?>{
+                    'content': '{"thought":"recovered","findings":[],"action":{"type":"done","verdict":"pass","summary":"OK"}}',
+                  },
+                },
+              ],
+              'usage': <String, Object?>{'total_tokens': 50},
+            }),
+            200,
+          );
+        });
+
+        final client = OpenAiCompatibleClient(
+          config: const LlmConfig(baseUrl: 'http://localhost:1234/v1'),
+          retry: const RetryConfig(
+            maxRetries: 3,
+            baseDelayMs: 1,
+            maxDelayMs: 5,
+          ),
+          onRetry: (_, _, _, _) => retryNotices += 1,
+          httpClient: mockHttp,
+          environment: const <String, String>{},
+        );
+
+        final response = await client.complete(
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+        );
+        expect(calls, 3);
+        expect(retryNotices, 2);
+        expect(
+          ActionParser.parse(response.content, step: 1).action,
+          isA<DoneAction>(),
+        );
+      },
+    );
   });
 
   group('QaBrain', () {

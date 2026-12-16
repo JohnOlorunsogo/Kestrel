@@ -100,12 +100,47 @@ final class AppConfig {
   final String? flavor;
 }
 
+/// Retry policy for transient LLM, device, and probe failures.
+final class RetryConfig {
+  /// Creates a [RetryConfig].
+  const RetryConfig({
+    this.maxRetries = 3,
+    this.baseDelayMs = 1500,
+    this.maxDelayMs = 15000,
+  });
+
+  /// Maximum consecutive retry attempts before failing.
+  final int maxRetries;
+
+  /// Initial backoff delay in milliseconds (doubles each retry).
+  final int baseDelayMs;
+
+  /// Maximum backoff delay cap in milliseconds.
+  final int maxDelayMs;
+
+  /// Computes the backoff delay for 1-based retry [attempt].
+  Duration delayForAttempt(int attempt) {
+    final shift = (attempt - 1).clamp(0, 10);
+    final ms = (baseDelayMs * (1 << shift)).clamp(0, maxDelayMs);
+    return Duration(milliseconds: ms);
+  }
+
+  /// Returns a copy with overridden fields.
+  RetryConfig copyWith({int? maxRetries, int? baseDelayMs, int? maxDelayMs}) =>
+      RetryConfig(
+        maxRetries: maxRetries ?? this.maxRetries,
+        baseDelayMs: baseDelayMs ?? this.baseDelayMs,
+        maxDelayMs: maxDelayMs ?? this.maxDelayMs,
+      );
+}
+
 /// Top-level configuration loaded from `kestrel.yaml` and CLI flags.
 final class KestrelConfig {
   /// Creates a [KestrelConfig].
   const KestrelConfig({
     this.llm = const LlmConfig(),
     this.budget = const BudgetConfig(),
+    this.retry = const RetryConfig(),
     this.app = const AppConfig(),
     this.preRunHooks = const <String>[],
   });
@@ -123,6 +158,7 @@ final class KestrelConfig {
 
     final llmMap = doc['llm'] as YamlMap?;
     final budgetMap = doc['budget'] as YamlMap?;
+    final retryMap = doc['retry'] as YamlMap?;
     final appMap = doc['app'] as YamlMap?;
     final hooksMap = doc['hooks'] as YamlMap?;
 
@@ -148,6 +184,11 @@ final class KestrelConfig {
         deadControlThreshold:
             (budgetMap?['deadControlThreshold'] as num?)?.toInt() ?? 3,
       ),
+      retry: RetryConfig(
+        maxRetries: (retryMap?['maxRetries'] as num?)?.toInt() ?? 3,
+        baseDelayMs: (retryMap?['baseDelayMs'] as num?)?.toInt() ?? 1500,
+        maxDelayMs: (retryMap?['maxDelayMs'] as num?)?.toInt() ?? 15000,
+      ),
       app: AppConfig(
         dir: appMap?['dir'] as String?,
         device: appMap?['device'] as String?,
@@ -162,6 +203,9 @@ final class KestrelConfig {
 
   /// Loop budget limits.
   final BudgetConfig budget;
+
+  /// Retry policy for transient network, model, or device errors.
+  final RetryConfig retry;
 
   /// Flutter app launch configuration.
   final AppConfig app;
