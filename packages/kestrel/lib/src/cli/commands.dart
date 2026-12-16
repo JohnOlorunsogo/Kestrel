@@ -336,6 +336,11 @@ final class VerifyCommand extends Command<int> {
         help: 'Override model ID (auto-detected from /models if omitted).',
       )
       ..addOption('max-steps', help: 'Maximum agent steps.')
+      ..addOption(
+        'max-retries',
+        help:
+            'Maximum consecutive retries on transient LLM/device/probe errors.',
+      )
       ..addFlag(
         'close-app',
         negatable: false,
@@ -374,6 +379,10 @@ final class VerifyCommand extends Command<int> {
     final maxSteps =
         int.tryParse(argResults!['max-steps'] as String? ?? '') ??
         config.budget.maxSteps;
+    final maxRetries =
+        int.tryParse(argResults!['max-retries'] as String? ?? '') ??
+        config.retry.maxRetries;
+    final retryConfig = config.retry.copyWith(maxRetries: maxRetries);
 
     final baseLlmConfig = config.llm.copyWith(
       baseUrl: argResults!['llm-url'] as String?,
@@ -427,7 +436,16 @@ final class VerifyCommand extends Command<int> {
         runtimeMonitor: monitor,
       );
       final brain = QaBrain(
-        llmClient: OpenAiCompatibleClient(config: llmConfig),
+        llmClient: OpenAiCompatibleClient(
+          config: llmConfig,
+          retry: retryConfig,
+          onRetry: (int attempt, int max, Object error, Duration delay) {
+            final sec = (delay.inMilliseconds / 1000).toStringAsFixed(1);
+            console.retry(
+              'LLM request failed ($error) — retrying $attempt/$max in ${sec}s...',
+            );
+          },
+        ),
         promptBuilder: PromptBuilder(mode: mode),
       );
       final loop = VerifyLoop(
@@ -435,6 +453,7 @@ final class VerifyCommand extends Command<int> {
         brain: brain,
         inputDriver: inputDriver,
         budget: config.budget.copyWith(maxSteps: maxSteps),
+        retry: retryConfig,
       );
 
       console.phase(2, 3, 'Running verification loop...');
@@ -445,6 +464,20 @@ final class VerifyCommand extends Command<int> {
           console.step(record, maxSteps: maxSteps);
           await writer.writeStep(runDir, record);
         },
+        onRetry:
+            (
+              int step,
+              String phase,
+              int attempt,
+              int max,
+              Object error,
+              Duration delay,
+            ) {
+              final sec = (delay.inMilliseconds / 1000).toStringAsFixed(1);
+              console.retry(
+                'Step $step ($phase) error ($error) — retrying $attempt/$max in ${sec}s...',
+              );
+            },
       );
 
       final files = await writer.writeFinal(runDir, report);
@@ -455,6 +488,7 @@ final class VerifyCommand extends Command<int> {
         appLeftOpen: !closeApp,
       );
 
+      if (report.stopReason == 'unrecoverable_error') return 2;
       return report.verdict == RunVerdict.pass ? 0 : 1;
     } finally {
       await monitor.stop();

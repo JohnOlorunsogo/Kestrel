@@ -206,7 +206,120 @@ void main() {
         expect(isBlockingFinding(report.findings.first), isFalse);
       },
     );
+
+    test('recovers from transient device failure and completes goal', () async {
+      final fakeInput = _FakeInputDriver(
+        const UiSnapshot(
+          snapshotId: 1,
+          route: '/home',
+          viewport: ViewportInfo(width: 400, height: 800, devicePixelRatio: 1),
+          elements: <UiElement>[],
+          visibleText: <String>['Home'],
+        ),
+      );
+
+      final flakyDevice = _FlakyDeviceDriver(
+        failuresBeforeSuccess: 2,
+        png: makeBlankPng(),
+      );
+      final perceiver = Perceiver(
+        inputDriver: fakeInput,
+        deviceDriver: flakyDevice,
+        runtimeMonitor: RuntimeMonitor(),
+      );
+      final brain = QaBrain(
+        llmClient: _FakeLlmClient(<String>[
+          '{"thought":"Done.","findings":[],"action":{"type":"done","verdict":"pass","summary":"OK"}}',
+        ]),
+        promptBuilder: const PromptBuilder(mode: QaMode.smoke),
+      );
+
+      var retries = 0;
+      final loop = VerifyLoop(
+        perceiver: perceiver,
+        brain: brain,
+        inputDriver: fakeInput,
+        retry: const RetryConfig(maxRetries: 3, baseDelayMs: 1, maxDelayMs: 5),
+      );
+      final report = await loop.run(
+        goal: 'Open home',
+        onRetry: (_, _, _, _, _, _) => retries += 1,
+      );
+
+      expect(retries, 2);
+      expect(report.verdict, RunVerdict.pass);
+      expect(report.stopReason, 'done');
+    });
+
+    test(
+      'aborts gracefully with blocked verdict after exhausting retries',
+      () async {
+        final fakeInput = _FakeInputDriver(
+          const UiSnapshot(
+            snapshotId: 1,
+            route: '/home',
+            viewport: ViewportInfo(
+              width: 400,
+              height: 800,
+              devicePixelRatio: 1,
+            ),
+            elements: <UiElement>[],
+            visibleText: <String>['Home'],
+          ),
+        );
+
+        final deadDevice = _FlakyDeviceDriver(
+          failuresBeforeSuccess: 99,
+          png: makeBlankPng(),
+        );
+        final perceiver = Perceiver(
+          inputDriver: fakeInput,
+          deviceDriver: deadDevice,
+          runtimeMonitor: RuntimeMonitor(),
+        );
+        final brain = QaBrain(
+          llmClient: _FakeLlmClient(const <String>[]),
+          promptBuilder: const PromptBuilder(mode: QaMode.smoke),
+        );
+
+        final loop = VerifyLoop(
+          perceiver: perceiver,
+          brain: brain,
+          inputDriver: fakeInput,
+          retry: const RetryConfig(
+            maxRetries: 2,
+            baseDelayMs: 1,
+            maxDelayMs: 5,
+          ),
+        );
+        final report = await loop.run(goal: 'Open home');
+
+        expect(report.verdict, RunVerdict.blocked);
+        expect(report.stopReason, 'unrecoverable_error');
+        expect(report.verdictReason, contains('after 2 retries'));
+      },
+    );
   });
+}
+
+final class _FlakyDeviceDriver implements DeviceDriver {
+  _FlakyDeviceDriver({required this.failuresBeforeSuccess, required this.png});
+
+  final int failuresBeforeSuccess;
+  final Uint8List png;
+  int _attempts = 0;
+
+  @override
+  String get platform => 'ios';
+
+  @override
+  Future<Uint8List> takeScreenshot() async {
+    _attempts += 1;
+    if (_attempts <= failuresBeforeSuccess) {
+      throw StateError('Simulator screenshot timed out (#$_attempts)');
+    }
+    return png;
+  }
 }
 
 final class _FakeInputDriver implements InputDriver {

@@ -124,6 +124,16 @@ extension on StepObservation {
   String get routeOrUnknown => snapshot.route ?? '(unknown)';
 }
 
+/// Callback invoked when a step hits a transient failure and is retried.
+typedef StepRetryCallback = void Function(
+  int step,
+  String phase,
+  int attempt,
+  int maxRetries,
+  Object error,
+  Duration delay,
+);
+
 /// Bounded Observe → Reason → Act → Detect verification loop.
 final class VerifyLoop {
   /// Creates a [VerifyLoop].
@@ -132,6 +142,7 @@ final class VerifyLoop {
     required this.brain,
     required this.inputDriver,
     this.budget = const BudgetConfig(),
+    this.retry = const RetryConfig(),
     Logger? logger,
   }) : _logger = logger ?? Logger('kestrel.loop');
 
@@ -147,6 +158,9 @@ final class VerifyLoop {
   /// Step, token, time, and dead-control limits.
   final BudgetConfig budget;
 
+  /// Retry policy for transient step/device/probe/LLM errors.
+  final RetryConfig retry;
+
   final Logger _logger;
 
   /// Executes the verification loop for [goal] and returns a [RunReport].
@@ -154,6 +168,7 @@ final class VerifyLoop {
     required String goal,
     String? specText,
     Future<void> Function(StepRecord record)? onStep,
+    StepRetryCallback? onRetry,
   }) async {
     final stopwatch = Stopwatch()..start();
     final deadControl = DeadControlDetector(
@@ -171,8 +186,10 @@ final class VerifyLoop {
 
     AgentAction? previousAction;
     UiElement? previousTarget;
+    var consecutiveErrors = 0;
 
-    for (var step = 1; step <= budget.maxSteps; step++) {
+    var step = 1;
+    while (step <= budget.maxSteps) {
       if (stopwatch.elapsed.inSeconds >= budget.timeoutSeconds) {
         stopReason = 'timeout';
         verdictReason = 'timed out after ${budget.timeoutSeconds}s';
@@ -180,96 +197,132 @@ final class VerifyLoop {
         break;
       }
 
-      final observation = await perceiver.observe(step);
+      var currentPhase = 'observe';
+      try {
+        final observation = await perceiver.observe(step);
 
-      // 1. Convert deterministic runtime alerts into authoritative findings.
-      for (final alert in observation.runtimeAlerts) {
-        final finding = _findingFromAlert(alert, step: step);
-        findingsByKey.putIfAbsent(finding.dedupKey, () => finding);
-      }
+        // 1. Convert deterministic runtime alerts into authoritative findings.
+        for (final alert in observation.runtimeAlerts) {
+          final finding = _findingFromAlert(alert, step: step);
+          findingsByKey.putIfAbsent(finding.dedupKey, () => finding);
+        }
 
-      // 2. Check for dead/unresponsive controls via fingerprint stagnation.
-      final stagnation = deadControl.observe(
-        step: step,
-        fingerprint: observation.fingerprint,
-        lastAction: previousAction,
-        targetElement: previousTarget,
-      );
-      if (stagnation.finding != null) {
-        findingsByKey.putIfAbsent(
-          stagnation.finding!.dedupKey,
-          () => stagnation.finding!,
-        );
-        stopReason = 'dead_control';
-        verdict = RunVerdict.fail;
-        verdictReason = 'dead control detected';
-        summary = stagnation.finding!.title;
-        break;
-      }
-
-      // 3. Ask QA brain for next action.
-      final turn = await brain.decide(
-        goal: goal,
-        observation: observation,
-        history: history,
-        specText: specText,
-      );
-      totalTokens += turn.usage.totalTokens;
-
-      for (final vlmFinding in turn.decision.findings) {
-        findingsByKey.putIfAbsent(vlmFinding.dedupKey, () => vlmFinding);
-      }
-
-      final record = StepRecord(
-        observation: observation,
-        decision: turn.decision,
-        latencyMs: turn.latencyMs,
-        tokensUsed: turn.usage.totalTokens,
-        fingerprintChanged: stagnation.changed,
-      );
-      steps.add(record);
-      if (onStep != null) {
-        await onStep(record);
-      }
-
-      final action = turn.decision.action;
-      _logger.info('Step $step: ${action.type} — ${turn.decision.thought}');
-
-      history.add(
-        StepHistoryEntry(
+        // 2. Check for dead/unresponsive controls via fingerprint stagnation.
+        final stagnation = deadControl.observe(
           step: step,
-          route: observation.snapshot.route,
-          actionSummary: _summarizeAction(action),
-          runtimeAlertCount: observation.runtimeAlerts.length,
+          fingerprint: observation.fingerprint,
+          lastAction: previousAction,
+          targetElement: previousTarget,
+        );
+        if (stagnation.finding != null) {
+          findingsByKey.putIfAbsent(
+            stagnation.finding!.dedupKey,
+            () => stagnation.finding!,
+          );
+          stopReason = 'dead_control';
+          verdict = RunVerdict.fail;
+          verdictReason = 'dead control detected';
+          summary = stagnation.finding!.title;
+          break;
+        }
+
+        // 3. Ask QA brain for next action.
+        currentPhase = 'decide';
+        final turn = await brain.decide(
+          goal: goal,
+          observation: observation,
+          history: history,
+          specText: specText,
+        );
+        totalTokens += turn.usage.totalTokens;
+
+        for (final vlmFinding in turn.decision.findings) {
+          findingsByKey.putIfAbsent(vlmFinding.dedupKey, () => vlmFinding);
+        }
+
+        final record = StepRecord(
+          observation: observation,
+          decision: turn.decision,
+          latencyMs: turn.latencyMs,
+          tokensUsed: turn.usage.totalTokens,
           fingerprintChanged: stagnation.changed,
-        ),
-      );
+        );
+        steps.add(record);
+        if (onStep != null) {
+          await onStep(record);
+        }
 
-      if (action is DoneAction) {
-        stopReason = 'done';
-        verdict = action.verdict;
-        verdictReason = action.verdict == RunVerdict.pass
-            ? 'goal completed'
-            : 'agent reported ${action.verdict.name}';
-        summary = action.summary;
-        break;
+        final action = turn.decision.action;
+        _logger.info('Step $step: ${action.type} — ${turn.decision.thought}');
+
+        history.add(
+          StepHistoryEntry(
+            step: step,
+            route: observation.snapshot.route,
+            actionSummary: _summarizeAction(action),
+            runtimeAlertCount: observation.runtimeAlerts.length,
+            fingerprintChanged: stagnation.changed,
+          ),
+        );
+
+        if (action is DoneAction) {
+          stopReason = 'done';
+          verdict = action.verdict;
+          verdictReason = action.verdict == RunVerdict.pass
+              ? 'goal completed'
+              : 'agent reported ${action.verdict.name}';
+          summary = action.summary;
+          break;
+        }
+
+        if (totalTokens >= budget.maxTokens) {
+          stopReason = 'max_tokens';
+          verdictReason =
+              'reached token budget ($totalTokens >= ${budget.maxTokens})';
+          summary =
+              'Reached token budget ($totalTokens >= ${budget.maxTokens}).';
+          break;
+        }
+
+        // 4. Execute chosen action.
+        currentPhase = 'execute';
+        previousAction = action;
+        previousTarget = _lookupTarget(observation.snapshot, action);
+        await inputDriver.execute(
+          action,
+          snapshotId: observation.snapshot.snapshotId,
+        );
+
+        consecutiveErrors = 0;
+        step += 1;
+      } on Object catch (error) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors > retry.maxRetries) {
+          stopReason = 'unrecoverable_error';
+          verdict = RunVerdict.blocked;
+          verdictReason =
+              'unrecoverable $currentPhase error after '
+              '${retry.maxRetries} retries';
+          summary = 'Aborted on step $step ($currentPhase): $error';
+          _logger.severe(summary);
+          break;
+        }
+        final delay = retry.delayForAttempt(consecutiveErrors);
+        _logger.warning(
+          'Step $step ($currentPhase) failed ($error); '
+          'retrying $consecutiveErrors/${retry.maxRetries} '
+          'in ${delay.inMilliseconds}ms',
+        );
+        onRetry?.call(
+          step,
+          currentPhase,
+          consecutiveErrors,
+          retry.maxRetries,
+          error,
+          delay,
+        );
+        await Future<void>.delayed(delay);
       }
-
-      if (totalTokens >= budget.maxTokens) {
-        stopReason = 'max_tokens';
-        verdictReason =
-            'reached token budget ($totalTokens >= ${budget.maxTokens})';
-        summary = 'Reached token budget ($totalTokens >= ${budget.maxTokens}).';
-        break;
-      }
-
-      // 4. Execute chosen action.
-      previousAction = action;
-      previousTarget = _lookupTarget(observation.snapshot, action);
-      await inputDriver.execute(
-        action,
-        snapshotId: observation.snapshot.snapshotId,
-      );
     }
 
     stopwatch.stop();

@@ -59,6 +59,11 @@ final class ConsoleReporter {
     _out.writeln('  ${_dim('•')} $message');
   }
 
+  /// Prints a transient-error retry notice so recovery is visible live.
+  void retry(String message) {
+    _out.writeln('  ${_yellow('↻')} ${_yellow(message)}');
+  }
+
   /// Prints a structured per-step trace line after each VLM turn.
   void step(StepRecord record, {required int maxSteps}) {
     final obs = record.observation;
